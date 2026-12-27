@@ -4,30 +4,14 @@ import { CURSOR_MARKER as cursor, ProcessTerminal, TuiMainScreen } from "@earend
 import xterm from "@xterm/headless";
 import mobileResize from "../mobile-resize.js";
 
-function session(t, mode = "tui", termux = false) {
-  const previous = process.env.TERMUX_VERSION;
-  if (termux) process.env.TERMUX_VERSION = "test";
-  else delete process.env.TERMUX_VERSION;
+function session(t, mode = "tui") {
   const events = {};
-  let command;
-  let status;
-  const ctx = { mode, ui: { notify(message) { status = message; } } };
-  mobileResize({
-    on(name, callback) { events[name] = callback; },
-    registerCommand(name, definition) {
-      assert.equal(name, "mobile-resize");
-      command = definition.handler;
-    },
-  });
-  t.after(() => {
-    events.session_shutdown();
-    if (previous === undefined) delete process.env.TERMUX_VERSION;
-    else process.env.TERMUX_VERSION = previous;
-  });
-  events.session_start({}, ctx);
+  mobileResize({ on(name, callback) { events[name] = callback; } });
+  const start = () => events.session_start({}, { mode });
+  t.after(events.session_shutdown);
+  start();
   return {
-    async run(args) { await command(args, ctx); return status; },
-    reload() { events.session_shutdown(); events.session_start({}, ctx); },
+    reload() { events.session_shutdown(); start(); },
     close: events.session_shutdown,
   };
 }
@@ -172,26 +156,23 @@ test("Pi handles width changes, missing markers and unreachable anchors", async 
   assert.equal(tui.fullRedraws, 4);
 });
 
-test("commands, reload and shutdown do not stack hooks or leak listeners", async t => {
+test("reload and shutdown do not stack hooks or leak listeners", t => {
   const original = TuiMainScreen.prototype.doRender;
   const listeners = process.stdout.listenerCount("resize");
   const ext = session(t);
-  assert.match(await ext.run(""), /: on/);
+  assert.notEqual(TuiMainScreen.prototype.doRender, original);
   ext.reload();
-  await ext.run("on");
+  assert.notEqual(TuiMainScreen.prototype.doRender, original);
   assert.equal(process.stdout.listenerCount("resize"), listeners + 1);
-  assert.match(await ext.run("off"), /: off/);
-  assert.equal(TuiMainScreen.prototype.doRender, original);
-  assert.match(await ext.run("auto"), /: on/);
   ext.close();
   assert.equal(TuiMainScreen.prototype.doRender, original);
   assert.equal(process.stdout.listenerCount("resize"), listeners);
 });
 
-test("Termux and noninteractive sessions leave the renderer alone", t => {
+test("noninteractive sessions leave the renderer alone", t => {
   const original = TuiMainScreen.prototype.doRender;
-  for (const mode of ["rpc", "json", "print", "tui"]) {
-    session(t, mode, mode === "tui");
+  for (const mode of ["rpc", "json", "print"]) {
+    session(t, mode);
     assert.equal(TuiMainScreen.prototype.doRender, original);
   }
 });

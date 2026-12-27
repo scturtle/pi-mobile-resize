@@ -7,15 +7,10 @@ const installed = Symbol.for("scturtle.pi-mobile-resize");
 function install() {
   const proto = TuiMainScreen?.prototype;
   const render = proto?.doRender;
-  if (process.env.TERMUX_VERSION) return { status: "off (Termux handles resizes)" };
-  if (proto?.handleTerminalResize) return { status: "off (native resize handler)" };
-  if (typeof render !== "function" || typeof proto.prepareFrame !== "function" ||
-      typeof proto.resetRenderState !== "function" || typeof ProcessTerminal !== "function") {
-    return { status: "off (unsupported Pi renderer)" };
-  }
-  if (render[installed]) return { status: "off (another copy is active)" };
+  if (typeof render !== "function" || proto.handleTerminalResize || render[installed] ||
+      typeof proto.prepareFrame !== "function" || typeof proto.resetRenderState !== "function" ||
+      typeof ProcessTerminal !== "function") return;
 
-  let active = true;
   let minRows = Infinity;
   function noteResize() {
     // Pi coalesces renders. A quick shrink and grow can drop rows even when
@@ -24,7 +19,7 @@ function install() {
   }
 
   function renderRows() {
-    if (!active || this.stopped || !(this.terminal instanceof ProcessTerminal)) return render.call(this);
+    if (!renderRows[installed] || this.stopped || !(this.terminal instanceof ProcessTerminal)) return render.call(this);
 
     const { columns, rows } = this.terminal;
     const shortest = Math.min(rows, minRows);
@@ -75,40 +70,21 @@ function install() {
   renderRows[installed] = true;
   proto.doRender = renderRows;
   process.stdout.on("resize", noteResize);
-  return {
-    status: "on (regular mode)",
-    dispose() {
-      active = false;
-      process.stdout.off("resize", noteResize);
-      if (proto.doRender === renderRows) proto.doRender = render;
-    },
+  return () => {
+    renderRows[installed] = false;
+    process.stdout.off("resize", noteResize);
+    if (proto.doRender === renderRows) proto.doRender = render;
   };
 }
 
 export default function mobileResize(pi) {
-  let hook;
-  function stop() {
-    hook?.dispose?.();
-    hook = undefined;
-  }
-
+  let dispose;
   pi.on("session_start", (_, ctx) => {
-    stop();
-    if (ctx.mode === "tui") hook = install();
+    dispose?.();
+    dispose = ctx.mode === "tui" ? install() : undefined;
   });
-  pi.on("session_shutdown", stop);
-  pi.registerCommand("mobile-resize", {
-    description: "Preserve scrollback on keyboard resizes [on|off|auto]",
-    async handler(args, ctx) {
-      if (ctx.mode !== "tui") return;
-      const mode = args.trim().toLowerCase();
-      if (mode && !["on", "off", "auto"].includes(mode)) {
-        ctx.ui.notify("Usage: /mobile-resize [on|off|auto]", "warning");
-        return;
-      }
-      if (mode === "off") stop();
-      else if (mode && !hook) hook = install();
-      ctx.ui.notify(`Mobile resize: ${hook?.status ?? "off"}`, "info");
-    },
+  pi.on("session_shutdown", () => {
+    dispose?.();
+    dispose = undefined;
   });
 }
