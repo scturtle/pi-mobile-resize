@@ -4,13 +4,27 @@ import { CURSOR_MARKER as cursor, ProcessTerminal, TuiMainScreen } from "@earend
 import xterm from "@xterm/headless";
 import mobileResize from "../mobile-resize.js";
 
+const backgrounds = {
+  toolPendingBg: "\x1b[48;5;236m",
+  toolSuccessBg: "\x1b[48;5;22m",
+  toolErrorBg: "\x1b[48;2;81;32;32m",
+};
+
 function session(t, mode = "tui") {
   const events = {};
-  mobileResize({ on(name, callback) { events[name] = callback; } });
-  const start = () => events.session_start({}, { mode });
+  const ctx = { mode, ui: { theme: { getBgAnsi: name => backgrounds[name] } } };
+  mobileResize({
+    on(name, callback) {
+      assert.equal(events[name], undefined, `duplicate ${name} listener`);
+      events[name] = callback;
+      return () => { delete events[name]; };
+    },
+  });
+  const start = () => events.session_start({}, ctx);
   t.after(events.session_shutdown);
   start();
   return {
+    finishTool(isError = false) { events.tool_execution_end?.({ isError }, ctx); },
     reload() { events.session_shutdown(); start(); },
     close: events.session_shutdown,
   };
@@ -45,12 +59,12 @@ class Terminal extends ProcessTerminal {
 }
 
 function setup(t, height, lines, showCursor = false) {
-  session(t);
+  const ext = session(t);
   const terminal = new Terminal(height);
   const tui = new TuiMainScreen(terminal, showCursor);
   const content = { lines, frames: 0, render() { this.frames++; return this.lines; }, invalidate() {} };
   tui.addChild(content);
-  return { tui, terminal, content, render: () => terminal.frame(tui) };
+  return { tui, terminal, content, ext, render: () => terminal.frame(tui) };
 }
 
 for (const visible of [false, true]) {
@@ -154,6 +168,108 @@ test("Pi handles width changes, missing markers and unreachable anchors", async 
   terminal.resize(5);
   await render();
   assert.equal(tui.fullRedraws, 4);
+});
+
+function toolLine(color, text) {
+  return `${backgrounds[color]} ${text}\x1b[49m`;
+}
+
+for (const isError of [false, true]) {
+  test(`a tall tool finishes without replaying history (error: ${isError})`, async t => {
+    const history = Array.from({ length: 100 }, (_, i) => "history " + i);
+    const code = Array.from({ length: 20 }, (_, i) => `\x1b[36mcode\x1b[39m ${i}`);
+    const footer = ["", "", "", "", "", `> 中文${cursor}`, "status", "footer"];
+    const resultRow = history.length + code.length;
+    const lines = (color, result, ...output) => [
+      ...history, ...code.map(s => toolLine(color, s)), toolLine(color, result), ...output, ...footer,
+    ];
+    const { tui, terminal, content, ext, render } = setup(t, 25, lines("toolPendingBg", "running"), true);
+    terminal.resize(25, 57);
+    await render();
+    const top = tui.previousViewportTop;
+    assert.equal(top, 104);
+    terminal.output = "";
+    ext.finishTool(isError);
+    const color = isError ? "toolErrorBg" : "toolSuccessBg";
+    content.lines = lines(color, "finished", "result 1", "result 2");
+    const frame = await render();
+    assert.equal(tui.fullRedraws, 1);
+    assert.doesNotMatch(terminal.output, /history |\x1b\[[23]J|\0/);
+    assert.deepEqual(frame.lines.slice(0, history.length), history);
+    const buffer = terminal.vt.buffer.active;
+    assert.equal(buffer.getLine(top - 1).getCell(0).getBgColor(), 236);
+    assert.equal(buffer.getLine(top).getCell(0).getBgColor(), isError ? 0x512020 : 22);
+    assert.equal(tui.previousLines[top - 1], content.lines[top - 1]);
+    assert.equal(frame.lines[resultRow], " finished");
+    assert.equal(frame.input, "> 中文");
+    assert.equal(frame.x, 6);
+    assert.equal(frame.viewport.at(-1), "footer");
+    terminal.output = "";
+    await render();
+    assert.doesNotMatch(terminal.output, /code|\x1b\[[23]J/);
+    assert.equal(content.frames, 3);
+  });
+}
+
+test("a tool finishing during a shrink still repairs the footer", async t => {
+  const lines = color => ["history", ...["a", "b", "c"].map(s => toolLine(color, s)), `> ${cursor}`, "footer"];
+  const { tui, terminal, content, ext, render } = setup(t, 6, lines("toolPendingBg"));
+  await render();
+  terminal.resize(4);
+  ext.finishTool();
+  content.lines = lines("toolSuccessBg");
+  const frame = await render();
+  assert.equal(tui.fullRedraws, 1);
+  assert.deepEqual(frame.viewport, [" b", " c", "> ", "footer"]);
+  assert.equal(frame.input, "> ");
+  assert.equal(frame.x, 2);
+});
+
+test("a real edit above the viewport still redraws when a tool finishes", async t => {
+  const lines = (color, text) => [toolLine(color, "title"), toolLine(color, text), "result", `> ${cursor}`, "footer"];
+  const { tui, content, ext, render } = setup(t, 3, lines("toolPendingBg", "old"));
+  await render();
+  ext.finishTool();
+  content.lines = lines("toolSuccessBg", "edited");
+  const frame = await render();
+  assert.equal(tui.fullRedraws, 2);
+  assert.equal(frame.lines[1], " edited");
+});
+
+test("a tool completion cannot mask unrelated style changes in history", async t => {
+  const lines = (color, fg) => [toolLine(color, `\x1b[${fg}mtext\x1b[39m`), `> ${cursor}`, "footer"];
+  const { tui, content, ext, render } = setup(t, 2, lines("toolPendingBg", 31));
+  await render();
+  ext.finishTool();
+  content.lines = lines("toolSuccessBg", 32);
+  await render();
+  assert.equal(tui.fullRedraws, 2);
+});
+
+test("a finished tool entirely in history keeps its old color without replaying", async t => {
+  const lines = color => [toolLine(color, "title"), `> ${cursor}`, "footer"];
+  const { tui, terminal, content, ext, render } = setup(t, 2, lines("toolPendingBg"));
+  await render();
+  ext.reload();
+  ext.finishTool();
+  content.lines = lines("toolSuccessBg");
+  terminal.output = "";
+  await render();
+  terminal.resize(4);
+  await render();
+  assert.equal(tui.fullRedraws, 1);
+  assert.doesNotMatch(terminal.output, /title|\x1b\[[23]J/);
+});
+
+test("the completion check is limited to the next frame", async t => {
+  const lines = color => [toolLine(color, "title"), `> ${cursor}`, "footer"];
+  const { tui, content, ext, render } = setup(t, 2, lines("toolPendingBg"));
+  await render();
+  ext.finishTool();
+  await render();
+  content.lines = lines("toolSuccessBg");
+  await render();
+  assert.equal(tui.fullRedraws, 2);
 });
 
 test("reload and shutdown do not stack hooks or leak listeners", t => {
